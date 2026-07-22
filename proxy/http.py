@@ -63,7 +63,6 @@ async def read_response(reader: asyncio.StreamReader) -> tuple[bytes, bool]:
     """Прочитать ровно один HTTP-ответ. Вернуть (сырые байты, можно_переиспользовать)."""
     head = await reader.readuntil(b"\r\n\r\n")
     headers = _parse_headers(head)
-    print(headers)
 
     te = headers.get("transfer-encoding", "").lower()
     cl = headers.get("content-length")
