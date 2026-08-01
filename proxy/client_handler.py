@@ -63,7 +63,42 @@ async def forward(message: bytes) -> bytes:
     raise last_err
 
 
+# --- graceful shutdown ---------------------------------------------------
+shutdown = asyncio.Event()            # взводится при остановке сервера
+_active: set[asyncio.Task] = set()    # живые обработчики клиентов
+
+
+async def drain(grace: float) -> None:
+    """Дать текущим соединениям завершить in-flight запрос, потом отменить
+    не уложившихся. Вызывается после server.close(), когда новых клиентов уже
+    нет: keep-alive циклы выходят сами, как только соединение простаивает."""
+    shutdown.set()
+    if not _active:
+        return
+    _, pending = await asyncio.wait(_active, timeout=grace)
+    for task in pending:              # не успели за grace — рубим
+        task.cancel()
+    if pending:
+        logger.warning(f"force-cancelled {len(pending)} connection(s) after {grace}s")
+
+
+async def _next_request(reader: asyncio.StreamReader) -> bytes | None:
+    """Следующий запрос — или None, если объявлен shutdown и соединение
+    простаивает. Гонка read vs shutdown: уже пришедший запрос дочитываем и
+    возвращаем, но НЕ ждём новый — так простаивающий keep-alive закрывается
+    сразу, а не висит до total_ms."""
+    read = asyncio.ensure_future(read_request(reader))
+    stop = asyncio.ensure_future(shutdown.wait())
+    try:
+        done, _ = await asyncio.wait({read, stop}, return_when=asyncio.FIRST_COMPLETED)
+        return read.result() if read in done else None
+    finally:
+        stop.cancel()
+        read.cancel()
+
+
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    _active.add(asyncio.current_task())
     addr = writer.get_extra_info('peername')
     logger.info(f"Client {addr} connected.")
 
@@ -75,7 +110,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 # корутину вечно.
                 async with asyncio.timeout(config.timeouts.total_ms / 1000):
                     try:
-                        data = await read_request(reader)
+                        data = await _next_request(reader)
                     except asyncio.IncompleteReadError as e:
                         if e.partial:
                             logger.warning(f"Client {addr} sent truncated request.")
@@ -84,6 +119,10 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                         break
                     except (asyncio.LimitOverrunError, ValueError):
                         logger.warning(f"Client {addr} sent malformed request.")
+                        break
+
+                    if data is None:  # graceful shutdown, соединение простаивало
+                        logger.debug(f"Client {addr} closed on shutdown.")
                         break
 
                     logger.info(f"Client {addr} -> read {len(data)} bytes from client.")
@@ -104,6 +143,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     except Exception as e:
         logger.warning(f"Error handling client {addr}: {e}")
     finally:
+        _active.discard(asyncio.current_task())
         # Gracefully shut down the connection
         writer.close()
         await writer.wait_closed()
