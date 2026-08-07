@@ -4,3 +4,5 @@
 examples
 .omc
 docs
+.pytest_cache
+summary.json   # вывод k6
