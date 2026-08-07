@@ -24,7 +24,12 @@ class Pool:
         try:
             while self._idle:
                 reader, writer = self._idle.popleft()
-                if not writer.is_closing():
+                # at_eof(), а не только is_closing(): когда апстрим сам закрывает
+                # простоявшее соединение (у uvicorn keep-alive 5s), к нам приходит
+                # FIN — reader видит EOF, а writer об этом не знает и остаётся
+                # "живым". Отдать такое наружу нельзя: тело запроса стримится и
+                # переиграть его на новом соединении уже нечем.
+                if not writer.is_closing() and not reader.at_eof():
                     return reader, writer
                 writer.close()   # протухло — выбрасываем, берём следующее/открываем новое
             async with asyncio.timeout(config.timeouts.connect_ms / 1000):

@@ -6,9 +6,9 @@ from typing import Awaitable, Callable
 # открытым, и надо точно знать, где кончается ОДИН ответ, чтобы не съесть
 # начало следующего.
 #
-# Тело ответа НЕ буферизуем: льём его в write() кусками. Иначе backpressure
-# фиктивен — writer.write() не блокирует, и один drain() в конце тормозить
-# уже нечего, источник давно вычитан целиком.
+# Тела НЕ буферизуем — ни запроса, ни ответа: льём в write() кусками. Иначе
+# backpressure фиктивен — writer.write() не блокирует, и одному drain() в конце
+# тормозить уже нечего, источник давно вычитан целиком.
 
 CHUNK = 64 * 1024   # ponytail: совпадает с дефолтным high-water mark транспорта
 
@@ -49,44 +49,16 @@ async def _stream_chunked(reader: asyncio.StreamReader, write: Writer) -> None:
         await _stream_exactly(reader, size + 2, write)      # данные + CRLF
 
 
-async def _read_chunked(reader: asyncio.StreamReader) -> bytes:
-    # Тот же разбор, но с накоплением — для запроса, который мы буферизуем.
-    raw = bytearray()
+async def read_request_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str]]:
+    """Стартовая строка + заголовки запроса. Тело следом переливает stream_body().
 
-    async def collect(part: bytes) -> None:
-        raw.extend(part)
-
-    await _stream_chunked(reader, collect)
-    return bytes(raw)
-
-
-async def read_request(reader: asyncio.StreamReader) -> bytes:
-    """Прочитать ровно один HTTP-запрос из клиентского потока.
-
-    Зеркало read_head/stream_body: границы сообщения определяет протокол, а не
-    размер буфера. Иначе запрос >1024 байт режется на куски, а два склеенных
-    запроса уходят апстриму одной записью и второй ответ отравляет пул.
+    Границы сообщения определяет протокол, а не размер буфера: иначе запрос
+    >1024 байт режется на куски, а два склеенных запроса уходят апстриму одной
+    записью и второй ответ отравляет пул.
     Кидает IncompleteReadError, если клиент закрыл соединение.
-
-    ponytail: запрос буферизуем целиком (в отличие от ответа) — именно это даёт
-    возможность переслать его на другой апстрим при сбое. Так же по умолчанию
-    ведёт себя nginx (proxy_request_buffering on). Стримить запрос — только
-    если появятся большие загрузки, и ценой отказа от ретраев.
     """
     head = await reader.readuntil(b"\r\n\r\n")
-    headers = _parse_headers(head)
-
-    te = headers.get("transfer-encoding", "").lower()
-    cl = headers.get("content-length")
-    if "chunked" in te:
-        body = await _read_chunked(reader)
-    elif cl is not None:
-        body = await reader.readexactly(int(cl))
-    else:
-        # GET/HEAD/DELETE без тела — самый частый случай
-        body = b""
-
-    return head + body
+    return head, _parse_headers(head)
 
 
 async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str]]:
@@ -95,9 +67,10 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str]
     отваливается именно здесь (апстрим закрыл его → IncompleteReadError сразу).
 
     1xx-ответы (100 Continue на Expect: 100-continue) промежуточные: тела у них
-    нет, за ними идёт настоящий ответ. Проглатываем — запрос мы всё равно
-    буферизуем целиком, так что клиенту 100 Continue уже не нужен. Иначе 100 уходит
-    клиенту как финальный ответ, а настоящий остаётся в сокете и отравляет пул.
+    нет, за ними идёт настоящий ответ. Проглатываем — свой 100 Continue клиенту
+    мы уже отправили сами (см. handle_client), второй ему не нужен. Иначе 100
+    уходит клиенту как финальный ответ, а настоящий остаётся в сокете и
+    отравляет пул.
     ponytail: 101 Switching Protocols тоже глотается — апгрейдов (websocket) здесь нет.
     """
     for _ in range(8):   # верхняя граница, чтобы апстрим не смог лить 1xx бесконечно
@@ -108,10 +81,13 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str]
 
 
 async def stream_body(reader: asyncio.StreamReader, headers: dict[str, str], write: Writer) -> None:
-    """Перелить тело ответа в write() кусками по CHUNK.
+    """Перелить тело сообщения в write() кусками по CHUNK.
 
-    Медленный write() тормозит чтение с апстрима → заполняется TCP receive
-    window → апстрим сам притормаживает. Это и есть backpressure.
+    Годится в обе стороны: клиент→апстрим (тело запроса) и апстрим→клиент
+    (тело ответа) — фрейминг у них общий.
+
+    Медленный write() тормозит чтение из источника → заполняется TCP receive
+    window → отправитель сам притормаживает. Это и есть backpressure.
     """
     te = headers.get("transfer-encoding", "").lower()
     cl = headers.get("content-length")
