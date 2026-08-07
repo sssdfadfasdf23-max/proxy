@@ -2,7 +2,7 @@ import asyncio
 import logging
 
 from proxy.config import config
-from proxy.http import read_request, read_response
+from proxy.http import Writer, is_keep_alive, read_head, read_request, stream_body
 from proxy.upstream_pool import Pool, next_pool
 
 logger = logging.getLogger("server.client_handler")
@@ -12,24 +12,50 @@ logger = logging.getLogger("server.client_handler")
 _CONN_ERRORS = (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError)
 
 
-async def _send_via_pool(pool: Pool, message: bytes) -> bytes:
+class UpstreamAborted(Exception):
+    """Ответ уже частично ушёл клиенту — ретрай невозможен, рвём соединение.
+
+    Нужен свой класс: сбой посреди тела — это OSError/IncompleteReadError,
+    которые входят в _CONN_ERRORS, и без сентинела циклы ретрая их проглотят
+    и отправят клиенту второй ответ поверх первого.
     """
-    Send a message via pool of connections.
+
+
+async def _send_via_pool(pool: Pool, message: bytes, write: Writer) -> int:
+    """
+    Send a message via pool of connections, stream the response into write().
 
     In case when we got an idle-connection, we retry with new one only once.
     (Similar to httpx, requests, nginx)
+
+    Точка невозврата — первый байт, отданный в write(). До неё (сбой на записи
+    запроса или на чтении заголовков) ретраим, после — UpstreamAborted.
     """
     last_err = None
     for attempt in range(2):
         reader, writer = await pool.acquire()
+        committed = False
+        sent = 0
+
+        async def counting_write(part: bytes) -> None:
+            nonlocal sent
+            await write(part)
+            sent += len(part)
+
         try:
             writer.write(message)
             async with asyncio.timeout(config.timeouts.write_ms / 1000):
                 await writer.drain()
             async with asyncio.timeout(config.timeouts.read_ms / 1000):
-                resp, keep_alive = await read_response(reader)
+                head, headers = await read_head(reader)
+
+                committed = True
+                await counting_write(head)
+                await stream_body(reader, headers, counting_write)
         except _CONN_ERRORS as e:
             pool.discard(writer)
+            if committed:
+                raise UpstreamAborted(f"failed after {sent} bytes sent to client") from e
             last_err = e
             # try again with new one connection
             continue
@@ -37,24 +63,26 @@ async def _send_via_pool(pool: Pool, message: bytes) -> bytes:
             pool.discard(writer)
             raise
         else:
-            # release in case when everything is alright
-            pool.release(reader, writer, reusable=keep_alive)
-            return resp
+            # release только после того, как тело вычитано ПОЛНОСТЬЮ — иначе
+            # соединение вернётся в пул с хвостом и отравит следующий запрос
+            pool.release(reader, writer, reusable=is_keep_alive(headers))
+            return sent
 
     # return error to the client
     raise last_err
 
 
-async def forward(message: bytes) -> bytes:
+async def forward(message: bytes, write: Writer) -> int:
     last_err = None
     upstreams_count = len(config.upstreams)
 
     for _ in range(upstreams_count):  # no more than upstreams count
         pool = next_pool()
         try:
-            resp = await _send_via_pool(pool, message)
-            logger.info(f"upstream {pool.host}:{pool.port} -> {len(resp)} bytes")
-            return resp
+            # UpstreamAborted не наследует OSError → пролетает мимо except ниже
+            sent = await _send_via_pool(pool, message, write)
+            logger.info(f"upstream {pool.host}:{pool.port} -> {sent} bytes")
+            return sent
         except _CONN_ERRORS as e:  # upstream is dead, try next one
             last_err = e
             logger.warning(f"upstream {pool.host}:{pool.port} failed: {e}, trying next")
@@ -102,6 +130,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     addr = writer.get_extra_info('peername')
     logger.info(f"Client {addr} connected.")
 
+    async def to_client(part: bytes) -> None:
+        writer.write(part)
+        async with asyncio.timeout(config.timeouts.write_ms / 1000):
+            await writer.drain()   # ← вот здесь и живёт backpressure
+
     try:
         while True:
             try:
@@ -127,13 +160,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
                     logger.info(f"Client {addr} -> read {len(data)} bytes from client.")
 
-                    data = await forward(message=data)
-                    logger.info(f"Client {addr} <- got {len(data)} bytes from upstream.")
-
-                    # Send data back to the client
-                    writer.write(data)
-                    await writer.drain()  # Clear the underlying buffer
-                    logger.info(f"Client {addr} -> sent {len(data)} bytes back to client.")
+                    # Тело ответа льётся клиенту по мере чтения с апстрима,
+                    # в память целиком не попадает.
+                    sent = await forward(message=data, write=to_client)
+                    logger.info(f"Client {addr} -> sent {sent} bytes back to client.")
+            except UpstreamAborted as e:
+                logger.warning(f"Client {addr} response aborted mid-stream: {e}")
+                break
             except TimeoutError:
                 logger.warning(f"Client {addr} request cycle timed out.")
                 break
