@@ -3,15 +3,17 @@ import logging
 import signal
 
 from proxy.client_handler import handle_client, drain
-from proxy.config import config
+from proxy.config import get_config
 
 logger = logging.getLogger("server")
+
+config = get_config()
 
 
 async def main():
     server = await asyncio.start_server(handle_client, host=config.host, port=config.port)
-    addrs = ', '.join(str(sock.getsockname()) for sock in server.sockets)
-    logger.info(f'Serving on {addrs}')
+    addrs = ", ".join(str(sock.getsockname()) for sock in server.sockets)
+    logger.info("Serving on %s", addrs)
 
     # SIGINT (Ctrl+C) / SIGTERM (kill, docker stop) → штатная остановка.
     # ponytail: add_signal_handler только для Unix; на Windows нужен иной путь.
@@ -31,9 +33,8 @@ async def main():
 
 
 if __name__ == "__main__":
-    # todo - setup logger according to config
     logging.basicConfig(
-        level=logging.INFO,
+        level=config.logging.level.upper(),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

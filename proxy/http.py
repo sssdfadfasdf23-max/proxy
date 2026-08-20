@@ -12,12 +12,18 @@ from typing import Awaitable, Callable
 
 CHUNK = 64 * 1024   # ponytail: совпадает с дефолтным high-water mark транспорта
 
+# Верхняя граница 1xx-ответов на один запрос, чтобы апстрим не лил их бесконечно.
+_MAX_INFORMATIONAL_RESPONSES = 8
+
 # Куда переливаем тело. Callable обязан применять backpressure (write + drain).
 Writer = Callable[[bytes], Awaitable[None]]
 
 
 def _parse_headers(head: bytes) -> dict[str, str]:
     # head — статус-строка + заголовки, включая финальный \r\n\r\n
+    # ponytail: дубли заголовков перезаписываются. Клиенту не вредит — сырые
+    # байты head форвардятся как есть, словарь нужен только для фрейминга и
+    # keep-alive; dict[str, list[str]] — если словарь понадобится для форвардинга.
     result: dict[str, str] = {}
     for line in head.split(b"\r\n")[1:]:   # [0] — статус-строка, пропускаем
         if b":" in line:
@@ -73,7 +79,7 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str]
     отравляет пул.
     ponytail: 101 Switching Protocols тоже глотается — апгрейдов (websocket) здесь нет.
     """
-    for _ in range(8):   # верхняя граница, чтобы апстрим не смог лить 1xx бесконечно
+    for _ in range(_MAX_INFORMATIONAL_RESPONSES):
         head = await reader.readuntil(b"\r\n\r\n")
         if not head.split(b" ", 2)[1].startswith(b"1"):
             return head, _parse_headers(head)
@@ -100,5 +106,8 @@ async def stream_body(reader: asyncio.StreamReader, headers: dict[str, str], wri
     # всегда шлёт Content-Length, поэтому сюда для реального тела не попадаем.
 
 
-def is_keep_alive(headers: dict[str, str]) -> bool:
-    return "close" not in headers.get("connection", "").lower()
+def is_keep_alive(head: bytes, headers: dict[str, str]) -> bool:
+    conn = headers.get("connection", "").lower()
+    if head.startswith(b"HTTP/1.0"):   # для 1.0 умолчание — close, а не keep-alive
+        return "keep-alive" in conn
+    return "close" not in conn

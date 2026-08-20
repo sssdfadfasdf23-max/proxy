@@ -2,7 +2,9 @@ import asyncio
 from collections import deque
 from itertools import cycle
 
-from proxy.config import config, UpstreamConfig
+from proxy.config import UpstreamConfig, get_config
+
+config = get_config()
 
 
 class Pool:
@@ -16,7 +18,7 @@ class Pool:
     def __init__(self, host: str, port: int, max_conns: int):
         self.host = host
         self.port = port
-        self._idle: deque = deque()
+        self._idle: deque[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = deque()
         self._sem = asyncio.Semaphore(max_conns)
 
     async def acquire(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -38,14 +40,16 @@ class Pool:
             self._sem.release()  # слот не удержали (напр. апстрим мёртв) — вернуть
             raise
 
-    def release(self, reader, writer, reusable: bool) -> None:
+    def release(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, reusable: bool
+    ) -> None:
         if reusable and not writer.is_closing():
             self._idle.append((reader, writer))
         else:
             writer.close()
         self._sem.release()
 
-    def discard(self, writer) -> None:
+    def discard(self, writer: asyncio.StreamWriter) -> None:
         # Соединение непригодно (ошибка/протухло) — закрыть и вернуть слот семафора.
         writer.close()
         self._sem.release()

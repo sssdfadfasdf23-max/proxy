@@ -1,11 +1,13 @@
 import asyncio
 import logging
 
-from proxy.config import config
+from proxy.config import get_config
 from proxy.http import Writer, is_keep_alive, read_head, read_request_head, stream_body
 from proxy.upstream_pool import Pool, next_pool
 
 logger = logging.getLogger("server.client_handler")
+
+config = get_config()
 
 
 # expected idle connection errors
@@ -90,12 +92,14 @@ async def _send_via_pool(
             # try again with new one connection
             continue
         except BaseException:
+            # Именно BaseException: CancelledError (таймаут/shutdown) тоже оставляет
+            # соединение в неопределённом состоянии — возвращать его в пул нельзя.
             pool.discard(writer)
             raise
         else:
             # release только после того, как тело вычитано ПОЛНОСТЬЮ — иначе
             # соединение вернётся в пул с хвостом и отравит следующий запрос
-            pool.release(reader, writer, reusable=is_keep_alive(headers))
+            pool.release(reader, writer, reusable=is_keep_alive(resp_head, headers))
             return sent
 
     # return error to the client
@@ -116,13 +120,14 @@ async def forward(
         try:
             # UpstreamAborted не наследует OSError → пролетает мимо except ниже
             sent = await _send_via_pool(pool, head, req_headers, client_reader, write)
-            logger.info(f"upstream {pool.host}:{pool.port} -> {sent} bytes")
+            logger.info("upstream %s:%s -> %s bytes", pool.host, pool.port, sent)
             return sent
         except _CONN_ERRORS as e:  # upstream is dead, try next one
             last_err = e
-            logger.warning(f"upstream {pool.host}:{pool.port} failed: {e}, trying next")
+            logger.warning("upstream %s:%s failed: %s, trying next", pool.host, pool.port, e)
 
     # in case when all the upstreams are dead
+    # last_err не None: конфиг гарантирует непустой upstreams → цикл выполнился
     raise last_err
 
 
@@ -142,7 +147,7 @@ async def drain(grace: float) -> None:
     for task in pending:              # не успели за grace — рубим
         task.cancel()
     if pending:
-        logger.warning(f"force-cancelled {len(pending)} connection(s) after {grace}s")
+        logger.warning("force-cancelled %d connection(s) after %ss", len(pending), grace)
 
 
 async def _next_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str]] | None:
@@ -162,8 +167,8 @@ async def _next_head(reader: asyncio.StreamReader) -> tuple[bytes, dict[str, str
 
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     _active.add(asyncio.current_task())
-    addr = writer.get_extra_info('peername')
-    logger.info(f"Client {addr} connected.")
+    addr = writer.get_extra_info("peername")
+    logger.info("Client %s connected.", addr)
 
     async def to_client(part: bytes) -> None:
         writer.write(part)
@@ -182,20 +187,20 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                             head = await _next_head(reader)
                         except asyncio.IncompleteReadError as e:
                             if e.partial:
-                                logger.warning(f"Client {addr} sent truncated request.")
+                                logger.warning("Client %s sent truncated request.", addr)
                             else:
-                                logger.debug(f"Client {addr} disconnected peacefully.")
+                                logger.debug("Client %s disconnected peacefully.", addr)
                             break
                         except (asyncio.LimitOverrunError, ValueError):
-                            logger.warning(f"Client {addr} sent malformed request.")
+                            logger.warning("Client %s sent malformed request.", addr)
                             break
 
                         if head is None:  # graceful shutdown, соединение простаивало
-                            logger.debug(f"Client {addr} closed on shutdown.")
+                            logger.debug("Client %s closed on shutdown.", addr)
                             break
 
                         start_line = head[0].split(b"\r\n", 1)[0].decode(errors="replace")
-                        logger.info(f"Client {addr} -> {start_line}")
+                        logger.info("Client %s -> %s", addr, start_line)
 
                         if head[1].get("expect", "").lower() == "100-continue":
                             # Клиент не пришлёт тело, пока не разрешим. Раньше это
@@ -208,21 +213,23 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                         # Тела в память целиком не попадают ни в одну сторону:
                         # запрос льётся апстриму, ответ — клиенту, по мере чтения.
                         sent = await forward(*head, client_reader=reader, write=to_client)
-                        logger.info(f"Client {addr} -> sent {sent} bytes back to client.")
+                        logger.info("Client %s -> sent %s bytes back to client.", addr, sent)
                 except UpstreamAborted as e:
-                    logger.warning(f"Client {addr} aborted mid-stream: {e}")
+                    logger.warning("Client %s aborted mid-stream: %s", addr, e)
                     break
                 except TimeoutError:
-                    logger.warning(f"Client {addr} request cycle timed out.")
+                    logger.warning("Client %s request cycle timed out.", addr)
                     break
 
     except asyncio.CancelledError:
         pass
     except Exception as e:
-        logger.warning(f"Error handling client {addr}: {e}")
+        # Падение одного клиента не должно ронять event loop и остальные задачи:
+        # логируем и закрываем только это соединение.
+        logger.warning("Error handling client %s: %s", addr, e)
     finally:
         _active.discard(asyncio.current_task())
         # Gracefully shut down the connection
         writer.close()
         await writer.wait_closed()
-        logger.info(f"Client {addr} connection closed.")
+        logger.info("Client %s connection closed.", addr)
