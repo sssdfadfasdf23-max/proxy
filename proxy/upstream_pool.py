@@ -2,9 +2,7 @@ import asyncio
 from collections import deque
 from itertools import cycle
 
-from proxy.config import UpstreamConfig, get_config
-
-config = get_config()
+from proxy.config import AppConfig
 
 
 class Pool:
@@ -15,11 +13,12 @@ class Pool:
     Semaphore ограничивает одновременные соединения (max_conns_per_upstream).
     """
 
-    def __init__(self, host: str, port: int, max_conns: int):
+    def __init__(self, host: str, port: int, max_conns: int, connect_timeout: float = 1.0):
         self.host = host
         self.port = port
         self._idle: deque[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = deque()
         self._sem = asyncio.Semaphore(max_conns)
+        self._connect_timeout = connect_timeout
 
     async def acquire(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         await self._sem.acquire()
@@ -34,7 +33,7 @@ class Pool:
                 if not writer.is_closing() and not reader.at_eof():
                     return reader, writer
                 writer.close()   # протухло — выбрасываем, берём следующее/открываем новое
-            async with asyncio.timeout(config.timeouts.connect_ms / 1000):
+            async with asyncio.timeout(self._connect_timeout):
                 return await asyncio.open_connection(self.host, self.port)
         except BaseException:
             self._sem.release()  # слот не удержали (напр. апстрим мёртв) — вернуть
@@ -55,19 +54,23 @@ class Pool:
         self._sem.release()
 
 
-_pools: dict[tuple[str, int], Pool] = {}
+class PoolRegistry:
+    """Пулы всех апстримов + round-robin между ними.
 
+    Экземпляр вместо прежних модульных глобалей (_pools, _rr): тесты поднимают
+    независимые наборы пулов, конфиг приходит явно. next() атомарен в event loop.
+    """
 
-def _pool_for(up: UpstreamConfig) -> Pool:
-    key = (up.host, up.port)
-    if key not in _pools:
-        _pools[key] = Pool(up.host, up.port, config.limits.max_conns_per_upstream)
-    return _pools[key]
+    def __init__(self, config: AppConfig):
+        self._rr = cycle([
+            Pool(
+                up.host,
+                up.port,
+                config.limits.max_conns_per_upstream,
+                config.timeouts.connect_ms / 1000,
+            )
+            for up in config.upstreams
+        ])
 
-
-# бесконечный курсор по апстримам; next() атомарен в event loop
-_rr = cycle(config.upstreams)
-
-
-def next_pool() -> Pool:
-    return _pool_for(next(_rr))
+    def next_pool(self) -> Pool:
+        return next(self._rr)

@@ -1,10 +1,12 @@
 # Запускать из корня репо: PYTHONPATH=. python tests/test_streaming.py
-# (импорт proxy.config читает config.yaml из CWD)
+# (get_config() читает config.yaml из CWD)
 import asyncio
 
-import proxy.client_handler as ch
-from proxy.client_handler import UpstreamAborted, _send_via_pool
+from proxy.client_handler import ProxyServer, UpstreamAborted
+from proxy.config import get_config
 from proxy.upstream_pool import Pool
+
+srv = ProxyServer(get_config())
 
 BODY = 200_000
 REQ = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -72,7 +74,7 @@ async def test_streams_before_upstream_finishes():
 
     server, pool = await serve(upstream)
     write, parts = await collector()
-    task = asyncio.create_task(_send_via_pool(pool, REQ, NO_BODY, client(), write))
+    task = asyncio.create_task(srv._send_via_pool(pool, REQ, NO_BODY, client(), write))
 
     # ключевое: клиенту ушли байты ТЕЛА, а апстрим ещё не дописал ответ
     got_body = lambda: sum(map(len, parts)) > len(head(BODY))
@@ -110,7 +112,7 @@ async def test_streams_request_before_client_finishes():
     req_head, req_headers = post(BODY)
     creader = client(b"a" * (BODY // 2), eof=False)        # половина, дальше молчим
     task = asyncio.create_task(
-        _send_via_pool(pool, req_head, req_headers, creader, write)
+        srv._send_via_pool(pool, req_head, req_headers, creader, write)
     )
 
     assert await wait_until(got.is_set), "тело запроса не пошло апстриму — буферизуется"
@@ -144,7 +146,7 @@ async def test_retry_before_body():
     server, pool = await serve(upstream)
     write, parts = await collector()
     sent = await asyncio.wait_for(
-        _send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
+        srv._send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
     )
     assert b"".join(parts) == head(4) + b"body"
     assert sent == len(head(4)) + 4
@@ -170,7 +172,7 @@ async def test_no_retry_once_request_body_sent():
     req_head, req_headers = post(10)
     try:
         await asyncio.wait_for(
-            _send_via_pool(pool, req_head, req_headers, client(b"x" * 10), write),
+            srv._send_via_pool(pool, req_head, req_headers, client(b"x" * 10), write),
             timeout=5,
         )
     except UpstreamAborted:
@@ -202,7 +204,7 @@ async def test_stale_pooled_conn_not_reused():
 
     # 1) обычный запрос — соединение вернётся в пул как переиспользуемое
     await asyncio.wait_for(
-        _send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
+        srv._send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
     )
     assert pool._idle, "соединение не попало в пул"
     assert await wait_until(lambda: pool._idle[0][0].at_eof()), "апстрим не закрыл idle"
@@ -211,7 +213,7 @@ async def test_stale_pooled_conn_not_reused():
     write2, parts2 = await collector()
     req_head, req_headers = post(4)
     await asyncio.wait_for(
-        _send_via_pool(pool, req_head, req_headers, client(b"data"), write2), timeout=5
+        srv._send_via_pool(pool, req_head, req_headers, client(b"data"), write2), timeout=5
     )
     assert b"".join(parts2) == head(4) + b"body"
 
@@ -231,15 +233,15 @@ async def test_failover_to_next_upstream():
     server, live = await serve(upstream)
     dead = Pool("127.0.0.1", 1, max_conns=4)   # порт 1 никто не слушает
     pools = iter([dead, live])
-    orig, ch.next_pool = ch.next_pool, lambda: next(pools)
+    orig, srv._pools.next_pool = srv._pools.next_pool, lambda: next(pools)
     try:
         write, parts = await collector()
         await asyncio.wait_for(
-            ch.forward(REQ, NO_BODY, client(), write), timeout=5
+            srv.forward(REQ, NO_BODY, client(), write), timeout=5
         )
         assert b"".join(parts) == head(4) + b"body"
     finally:
-        ch.next_pool = orig
+        srv._pools.next_pool = orig
 
     server.close()
     await server.wait_closed()
@@ -258,7 +260,7 @@ async def test_abort_mid_body():
     write, parts = await collector()
     try:
         await asyncio.wait_for(
-            _send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
+            srv._send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
         )
     except UpstreamAborted:
         pass
@@ -284,7 +286,7 @@ async def test_chunked_forwarded_raw():
     server, pool = await serve(upstream)
     write, parts = await collector()
     sent = await asyncio.wait_for(
-        _send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
+        srv._send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
     )
     assert b"".join(parts) == resp
     assert sent == len(resp)
@@ -305,7 +307,7 @@ async def test_skips_100_continue():
     server, pool = await serve(upstream)
     write, parts = await collector()
     await asyncio.wait_for(
-        _send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
+        srv._send_via_pool(pool, REQ, NO_BODY, client(), write), timeout=5
     )
     assert b"".join(parts) == head(4) + b"body"
 
@@ -328,21 +330,21 @@ async def test_client_abort_does_not_retry_upstreams():
         tried += 1
         return pool
 
-    orig, ch.next_pool = ch.next_pool, counting_next_pool
+    orig, srv._pools.next_pool = srv._pools.next_pool, counting_next_pool
     try:
         write, parts = await collector()
         req_head, req_headers = post(4)
         try:
             # обещали 4 байта тела, прислали 2 и закрылись
             await asyncio.wait_for(
-                ch.forward(req_head, req_headers, client(b"xx"), write), timeout=5
+                srv.forward(req_head, req_headers, client(b"xx"), write), timeout=5
             )
         except UpstreamAborted:
             pass
         else:
             raise AssertionError("ожидали UpstreamAborted")
     finally:
-        ch.next_pool = orig
+        srv._pools.next_pool = orig
 
     assert tried == 1, f"клиент оборвался, а forward перебрал {tried} апстрима"
     assert not parts, "клиенту ничего не ушло"
@@ -363,8 +365,8 @@ async def test_expect_100_continue():
         await writer.drain()
 
     up, pool = await serve(upstream)
-    orig, ch.next_pool = ch.next_pool, lambda: pool
-    proxy = await asyncio.start_server(ch.handle_client, "127.0.0.1", 0)
+    orig, srv._pools.next_pool = srv._pools.next_pool, lambda: pool
+    proxy = await asyncio.start_server(srv.handle_client, "127.0.0.1", 0)
     port = proxy.sockets[0].getsockname()[1]
     try:
         r, w = await asyncio.open_connection("127.0.0.1", port)
@@ -382,7 +384,7 @@ async def test_expect_100_continue():
         assert resp == head(4) + b"body", resp
         w.close()
     finally:
-        ch.next_pool = orig
+        srv._pools.next_pool = orig
         proxy.close()
         await proxy.wait_closed()
 
